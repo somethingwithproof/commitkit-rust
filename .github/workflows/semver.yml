@@ -35,6 +35,8 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.REPO_TOKEN }}
+          # The job pushes the release tag with this token.
+          persist-credentials: true
 
       - name: Configure Git
         run: |

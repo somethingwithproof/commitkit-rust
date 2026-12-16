@@ -1,3 +1,16 @@
+# Changelog
+
+All notable changes to CommitKit will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## Unreleased
+
+### Fixed
+
+- Prepare releases through a pull request so protected branches can publish a version that matches the CLI.
+
 ## 1.0.0 (2026-07-20)
 
 ### ⚠ BREAKING CHANGES
@@ -41,15 +54,6 @@
 * resolve formatting and build issues ([da7ae5d](https://github.com/somethingwithproof/commitkit-rust/commit/da7ae5db561e80462c5318f1dea2bb4ce23f139e))
 * resolve workflow YAML syntax errors ([cc88a7b](https://github.com/somethingwithproof/commitkit-rust/commit/cc88a7b7d2e97a8b826dbc9cc5549f025166528b))
 * update GitHub Actions versions and add workflow_dispatch ([6af1247](https://github.com/somethingwithproof/commitkit-rust/commit/6af1247ff0d5772dfe13f51f44382267079b9b4b))
-
-# Changelog
-
-All notable changes to CommitKit will be documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-## Unreleased
 
 ## 0.1.0 (2024-05-05)
 

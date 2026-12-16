@@ -6,20 +6,32 @@ name: Release
 on:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/semver.yml
+      - .github/scripts/*.py
+      - Cargo.toml
+      - Cargo.lock
+      - CHANGELOG.md
   workflow_dispatch:
+    inputs:
+      version:
+        description: Reviewed version without the v prefix
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Semantic Release
+  verify:
+    name: Check release build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -29,29 +41,65 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check release metadata
+        env:
+          VERSION: ${{ inputs.version }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s .github/scripts
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            python3 .github/scripts/release.py verify "$VERSION" > /dev/null
+          elif [[ "$PR_BRANCH" == release/v* ]]; then
+            python3 .github/scripts/release.py verify "${PR_BRANCH#release/v}" > /dev/null
+          fi
+
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           toolchain: "1.88"
 
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-
-      - name: Install semantic-release
+      - name: Test and check the release binary
         run: |
-          npm install --global \
-            semantic-release@^25 \
-            @semantic-release/changelog@^6 \
-            @semantic-release/git@^10 \
-            @semantic-release/github@^12 \
-            conventional-changelog-conventionalcommits@^9
+          set -euo pipefail
+          cargo test --locked
+          cargo build --release --locked
+          version=$(python3 .github/scripts/release.py version)
+          test "$(target/release/commitkit --version)" = "commitkit $version"
 
-      - name: Run semantic-release
+  publish:
+    name: Publish the reviewed merge
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the merged release PR and publish its exact commit
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: semantic-release
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release.py check-published
+          notes=$(python3 .github/scripts/release.py verify "$VERSION")
+          tag="v$VERSION"
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/commits/$GITHUB_SHA/pulls" |
+            jq -e --arg branch "release/$tag" --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              any(.[]; .merged_at != null and .merge_commit_sha == $sha
+                and .base.ref == "main" and .head.ref == $branch
+                and .head.repo.full_name == $repo)'
+          # This final main read selects the verified commit. Later merges do not change the selection.
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          # Creating the ref first fails on an existing tag, even if it appeared during the build.
+          gh api "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+          gh release create "$tag" --verify-tag --title "$tag" --notes "$notes" --generate-notes

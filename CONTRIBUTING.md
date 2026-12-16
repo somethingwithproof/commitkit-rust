@@ -92,16 +92,42 @@ docs: update installation instructions
 
 ## Release Process
 
-Releases are managed by maintainers using the following process:
+Maintainers prepare and publish releases in separate steps. Pushes to `main`
+run the release checks without creating tags or publishing releases.
 
-1. Determine the appropriate version bump based on [Semantic Versioning](https://semver.org/).
-2. Use the "Semantic Versioning" GitHub Action workflow to create a new version.
-3. The workflow will automatically:
-   - Update the version in Cargo.toml
-   - Update CHANGELOG.md
-   - Commit and tag the changes
-   - Push the changes to GitHub
-   - Trigger the release workflow
+1. Run **Semantic Versioning** on `main`. Choose a [SemVer](https://semver.org/)
+   bump from the highest stable `vX.Y.Z` tag. The historical `v1.0.0` tag still
+   declares `0.1.0` in Cargo. For example, a minor bump from that tag prepares
+   `1.1.0`. The workflow uses the existing repository token to push a
+   `release/vX.Y.Z` branch and open a pull request against `main`.
+2. Review the version in `Cargo.toml` and the local `commitkit` entry in
+   `Cargo.lock`. Check the dated release notes in `CHANGELOG.md` and edit them
+   in the PR as needed. Merge after review and successful CI.
+3. While the merge is still the tip of `main`, run **Release** on `main` with
+   the exact version, such as `1.1.0`. The workflow tests the locked build,
+   checks the CLI version and verifies the merged release PR. It creates the
+   tag on that commit and publishes the reviewed notes along with GitHub's
+   generated notes.
+4. Run **SLSA Level 3 Provenance** against the published tag. Releases created
+   with the workflow token do not trigger the release event workflow. Use
+   `gh workflow run slsa-provenance.yml --ref vX.Y.Z -f language=rust` with
+   the actual tag. Check the resulting artifacts and provenance before
+   announcing the release.
+
+If `main` advances before publication, keep the pending version. Create a
+fresh `release/vX.Y.Z` branch from the new tip and update that version's release
+notes to include the intervening changes. Open a PR manually, repeat the review
+and CI checks, merge and dispatch **Release** again. **Semantic Versioning**
+refuses to bump an unpublished version.
+
+If publication stops after creating the tag, check whether GitHub already
+published the release. Confirm the tag points to the exact reviewed merge that
+passed the release checks. If only the GitHub release is missing, complete it
+manually using that existing tag and the reviewed notes. Stop and investigate
+any tag mismatch. The workflow never moves a tag.
+
+Run `python3 -m unittest discover -s .github/scripts` with Python 3.11 or newer
+to exercise version preparation and validation locally without publishing.
 
 ## Documentation
 

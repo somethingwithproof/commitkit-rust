@@ -7,119 +7,65 @@ on:
   workflow_dispatch:
     inputs:
       bump_type:
-        description: 'Version bump type'
+        description: Version bump from the latest stable tag
         required: true
-        default: 'patch'
+        default: patch
         type: choice
         options:
           - patch
           - minor
           - major
 
-# Cancel previous runs on the same PR
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
-
-# Minimal permissions by default
 permissions:
   contents: read
 
 jobs:
   update-version:
-    name: Update version and create tag
+    name: Prepare release pull request
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           token: ${{ secrets.REPO_TOKEN }}
-          # The job pushes the release tag with this token.
           persist-credentials: true
 
-      - name: Configure Git
-        run: |
-          git config --global user.name "GitHub Action"
-          git config --global user.email "action@github.com"
-
-      - name: Get current version
-        id: current_version
-        run: echo "version=$(grep -m1 -oP '^version = "\K[^"]+' Cargo.toml)" >> $GITHUB_OUTPUT
-
-      - name: Determine new version
-        id: new_version
+      - name: Prepare Cargo metadata and changelog
+        id: prepare
         env:
-          CURRENT_VERSION: ${{ steps.current_version.outputs.version }}
-          BUMP_TYPE: ${{ github.event.inputs.bump_type }}
+          BUMP_TYPE: ${{ inputs.bump_type }}
         run: |
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT_VERSION"
+          set -euo pipefail
+          version=$(python3 .github/scripts/release.py prepare "$BUMP_TYPE")
+          cargo metadata --locked --format-version 1 > /dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-          if [ "$BUMP_TYPE" == "major" ]; then
-            MAJOR=$((MAJOR + 1))
-            MINOR=0
-            PATCH=0
-          elif [ "$BUMP_TYPE" == "minor" ]; then
-            MINOR=$((MINOR + 1))
-            PATCH=0
-          else
-            PATCH=$((PATCH + 1))
+      - name: Open a release PR for review
+        env:
+          GH_TOKEN: ${{ secrets.REPO_TOKEN }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="release/v$VERSION"
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          test "$main" = "$GITHUB_SHA"
+          existing=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -n "$existing" ]]; then
+            echo "::error::Review the existing $branch branch before preparing another release."
+            exit 1
           fi
-
-          NEW_VERSION="$MAJOR.$MINOR.$PATCH"
-          echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
-
-      - name: Update version in Cargo.toml
-        env:
-          NEW_VERSION: ${{ steps.new_version.outputs.version }}
-        run: |
-          sed -i 's/^version = "[0-9]*\.[0-9]*\.[0-9]*"/version = "'"$NEW_VERSION"'"/g' Cargo.toml
-
-      - name: Update CHANGELOG.md
-        env:
-          NEW_VERSION: ${{ steps.new_version.outputs.version }}
-        run: |
-          CHANGELOG_TEMP=$(mktemp)
-
-          # Extract content up to the first version header
-          sed -n '1,/^## /p' CHANGELOG.md | head -n -1 > "$CHANGELOG_TEMP"
-
-          # Add new version header
-          echo -e "## $NEW_VERSION ($(date +%Y-%m-%d))\n" >> "$CHANGELOG_TEMP"
-
-          # Add commits since last version
-          echo "### Changes" >> "$CHANGELOG_TEMP"
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -z "$LAST_TAG" ]; then
-            # If no previous tag, get all commits
-            git log --pretty=format:"- %s" >> "$CHANGELOG_TEMP"
-          else
-            # Get all commits since the last tag
-            git log --pretty=format:"- %s" $LAST_TAG..HEAD >> "$CHANGELOG_TEMP"
-          fi
-
-          echo -e "\n" >> "$CHANGELOG_TEMP"
-
-          # Append the rest of the existing changelog
-          sed -n '/^## /,$p' CHANGELOG.md >> "$CHANGELOG_TEMP"
-
-          # Replace the original changelog
-          mv "$CHANGELOG_TEMP" CHANGELOG.md
-
-      - name: Commit and tag new version
-        env:
-          NEW_VERSION: ${{ steps.new_version.outputs.version }}
-        run: |
-          git add Cargo.toml CHANGELOG.md
-          git commit -m "chore(release): bump version to $NEW_VERSION"
-          git tag -a "v$NEW_VERSION" -m "Release v$NEW_VERSION"
-          git push --follow-tags
-
-      - name: Job Summary
-        if: always()
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          echo "### Job Results ✅" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Status:** $JOB_STATUS" >> $GITHUB_STEP_SUMMARY
+          git switch -c "$branch"
+          git add -- Cargo.toml Cargo.lock CHANGELOG.md
+          git -c user.name="GitHub Action" -c user.email="action@github.com" \
+            commit -s -m "chore(release): prepare v$VERSION"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "chore(release): prepare v$VERSION" \
+            --body "Review the version, lockfile and release notes. After CI passes and this PR merges, dispatch Release on main with version $VERSION."

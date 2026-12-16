@@ -89,6 +89,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/release.py check-published
           notes=$(python3 .github/scripts/release.py verify "$VERSION")
           tag="v$VERSION"
           repo="repos/$GITHUB_REPOSITORY"
@@ -97,6 +98,7 @@ jobs:
               any(.[]; .merged_at != null and .merge_commit_sha == $sha
                 and .base.ref == "main" and .head.ref == $branch
                 and .head.repo.full_name == $repo)'
+          # This final main read selects the verified commit. Later merges do not change the selection.
           test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           # Creating the ref first fails on an existing tag, even if it appeared during the build.
           gh api "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"

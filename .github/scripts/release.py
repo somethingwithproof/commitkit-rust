@@ -3,6 +3,7 @@
 """Prepare and check CommitKit release metadata without publishing anything."""
 
 import argparse
+import json
 import re
 import subprocess
 import tomllib
@@ -26,6 +27,26 @@ def latest_version() -> str:
         check=True,
     )
     return latest
+
+
+def check_published() -> None:
+    # A failed publication can leave the tag reserved without a release.
+    tag = f"v{latest_version()}"
+    try:
+        data = json.loads(
+            subprocess.check_output(["gh", "api", f"repos/{{owner}}/{{repo}}/releases/tags/{tag}"], text=True)
+        )
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Could not confirm the GitHub release for {tag}") from error
+    if (
+        not isinstance(data, dict)
+        or data.get("tag_name") != tag
+        or data.get("draft") is not False
+        or data.get("prerelease") is not False
+        or not isinstance(data.get("published_at"), str)
+        or not data["published_at"].strip()
+    ):
+        raise ValueError(f"Complete the stable GitHub release for {tag} before advancing")
 
 
 def bumps(previous: str) -> dict[str, str]:
@@ -96,12 +117,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("version")
+    commands.add_parser("check-published")
     commands.add_parser("prepare").add_argument("bump", choices=("major", "minor", "patch"))
     commands.add_parser("verify").add_argument("version")
     args = parser.parse_args()
     try:
         if args.command == "version":
             print(package_version())
+        elif args.command == "check-published":
+            check_published()
         elif args.command == "prepare":
             print(prepare(latest_version(), args.bump))
         else:

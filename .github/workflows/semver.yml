@@ -38,6 +38,11 @@ jobs:
           token: ${{ secrets.REPO_TOKEN }}
           persist-credentials: true
 
+      - name: Require a published stable release before preparing another
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release.py check-published
+
       - name: Prepare Cargo metadata and changelog
         id: prepare
         env:

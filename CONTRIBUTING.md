@@ -94,6 +94,8 @@ docs: update installation instructions
 
 Maintainers prepare and publish releases in separate steps. Pushes to `main`
 run the release checks without creating tags or publishing releases.
+Both workflows require the highest stable tag to have a published
+GitHub release. Drafts and prereleases do not qualify.
 
 1. Run **Semantic Versioning** on `main`. Choose a [SemVer](https://semver.org/)
    bump from the highest stable `vX.Y.Z` tag. The historical `v1.0.0` tag still
@@ -103,18 +105,24 @@ run the release checks without creating tags or publishing releases.
 2. Review the version in `Cargo.toml` and the local `commitkit` entry in
    `Cargo.lock`. Check the dated release notes in `CHANGELOG.md` and edit them
    in the PR as needed. Merge after review and successful CI.
-3. While the merge is still the tip of `main`, run **Release** on `main` with
+3. **Check provenance before publishing.** The current
+   [provenance workflow](.github/workflows/slsa-provenance.yml) pins all three
+   generators to full commit IDs. The
+   [generator's verification contract](https://github.com/slsa-framework/slsa-github-generator/blob/v2.1.0/README.md#referencing-slsa-builders-and-generators)
+   requires an exact version tag. Changing the dispatch ref leaves the
+   generator reference unchanged. Keep the pins and hold any release
+   that requires verified provenance until a compatible build can produce
+   evidence that passes verification. Do not claim SLSA Level 3 for these
+   artifacts.
+4. While the merge is still the tip of `main`, run **Release** on `main` with
    the exact version, such as `1.1.0`. The workflow tests the locked build,
-   checks the CLI version and verifies the merged release PR. It creates the
-   tag on that commit and publishes the reviewed notes along with GitHub's
+   checks the CLI version and verifies the merged release PR. The final read
+   of `main` before tag creation fixes the candidate. A later merge cannot
+   change the selected commit. Tag creation and publication are separate
+   operations. The release includes the reviewed notes and GitHub's
    generated notes.
-4. Run **SLSA Level 3 Provenance** against the published tag. Releases created
-   with the workflow token do not trigger the release event workflow. Use
-   `gh workflow run slsa-provenance.yml --ref vX.Y.Z -f language=rust` with
-   the actual tag. Check the resulting artifacts and provenance before
-   announcing the release.
 
-If `main` advances before publication, keep the pending version. Create a
+If `main` advances before that final check, keep the pending version. Create a
 fresh `release/vX.Y.Z` branch from the new tip and update that version's release
 notes to include the intervening changes. Open a PR manually, repeat the review
 and CI checks, merge and dispatch **Release** again. **Semantic Versioning**

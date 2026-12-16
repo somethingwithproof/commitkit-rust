@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Thomas Vincent <thomasvincent@gmail.com>
 # SPDX-License-Identifier: MIT
 
+import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import chdir
@@ -48,6 +50,33 @@ class ReleaseTests(unittest.TestCase):
         for wrong in ("1.0.2", "v1.0.1", "01.0.1", "1.0.1-rc.1"):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 release.verify("1.0.0", wrong)
+
+    @patch("release.latest_version", return_value="1.1.0")
+    @patch("subprocess.check_output")
+    def test_only_a_published_stable_release_completes_the_tag(self, api, latest):
+        published = {
+            "tag_name": "v1.1.0",
+            "published_at": "2026-12-15T12:00:00Z",
+            "draft": False,
+            "prerelease": False,
+        }
+        api.return_value = json.dumps(published)
+        release.check_published()
+        api.assert_called_once_with(["gh", "api", "repos/{owner}/{repo}/releases/tags/v1.1.0"], text=True)
+        for change in (
+            {"draft": True},
+            {"prerelease": True},
+            {"tag_name": "v1.0.0"},
+            {"published_at": None},
+            {"published_at": " "},
+            {"published_at": True},
+        ):
+            api.return_value = json.dumps(published | change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "v1.1.0"):
+                release.check_published()
+        api.side_effect = subprocess.CalledProcessError(1, "gh api")
+        with self.assertRaisesRegex(ValueError, "v1.1.0"):
+            release.check_published()
 
     def test_reject_stale_missing_and_duplicate_root_lock_entries(self):
         release.prepare("1.0.0", "major")

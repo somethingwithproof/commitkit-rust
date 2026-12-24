@@ -49,6 +49,13 @@ pub fn setup_test_repo() -> TempDir {
         .status()
         .expect("Failed to disable git commit signing");
 
+    // Never read or write the hooks this computer shares between repositories
+    std::process::Command::new("git")
+        .args(["config", "core.hooksPath", ".git/hooks"])
+        .current_dir(temp_dir.path())
+        .status()
+        .expect("Failed to configure git hooks");
+
     temp_dir
 }
 

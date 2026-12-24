@@ -6,6 +6,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub struct GitHookManager {
     repo_path: PathBuf,
@@ -19,9 +20,59 @@ impl GitHookManager {
         }
     }
 
-    /// Get the path to the Git hooks directory
+    /// Get the path to the directory where Git looks for this repository's hooks
+    ///
+    /// Git decides, because worktrees and `core.hooksPath` move it.
     pub fn hooks_dir(&self) -> PathBuf {
-        self.repo_path.join(".git").join("hooks")
+        self.git_path("hooks")
+            .unwrap_or_else(|| self.repo_path.join(".git").join("hooks"))
+    }
+
+    fn git_path(&self, name: &str) -> Option<PathBuf> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--git-path", name])
+            .current_dir(&self.repo_path)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let path = String::from_utf8(output.stdout).ok()?;
+        Some(self.repo_path.join(path.trim_end_matches(['\r', '\n'])))
+    }
+
+    /// Install both hooks, or neither when one of them cannot be installed
+    pub fn install_hooks(&self) -> Result<()> {
+        self.check_hook_can_be_written("prepare-commit-msg")?;
+        self.check_hook_can_be_written("commit-msg")?;
+        self.install_prepare_commit_msg_hook()?;
+        self.install_commit_msg_hook()
+    }
+
+    /// Refuse to replace someone else's hook or to change other repositories
+    fn check_hook_can_be_written(&self, hook_name: &str) -> Result<()> {
+        let hooks_dir = self.hooks_dir();
+        let shared = Command::new("git")
+            .args(["config", "--show-scope", "--get", "core.hooksPath"])
+            .current_dir(&self.repo_path)
+            .output()
+            .is_ok_and(|output| {
+                output.stdout.starts_with(b"global") || output.stdout.starts_with(b"system")
+            });
+        if shared {
+            anyhow::bail!(
+                "core.hooksPath makes all your repositories share the hooks in {}. \
+                 Add commitkit to them by hand, or set core.hooksPath for this repository",
+                hooks_dir.display()
+            );
+        }
+
+        let hook_path = hooks_dir.join(hook_name);
+        if hook_path.exists() && !fs::read_to_string(&hook_path)?.contains("# CommitKit ") {
+            anyhow::bail!(
+                "{} already exists. Move it away, or add commitkit to it by hand",
+                hook_path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Check if a repository exists at the given path
@@ -31,6 +82,7 @@ impl GitHookManager {
 
     /// Install the CommitKit prepare-commit-msg hook
     pub fn install_prepare_commit_msg_hook(&self) -> Result<()> {
+        self.check_hook_can_be_written("prepare-commit-msg")?;
         self.ensure_hook_directory()?;
 
         let hook_path = self.hooks_dir().join("prepare-commit-msg");
@@ -40,15 +92,15 @@ impl GitHookManager {
 # This hook is called by "git commit" with the name of the file that has the
 # commit message, followed by the description of the commit message's source.
 
-# If commitkit is installed and available, use it to prepare the commit message
-if command -v commitkit > /dev/null 2>&1; then
-    # Save the original commit message
-    ORIG_MSG=$(cat "$1")
+# Only change messages given with -m or -F. In all other cases Git wrote the
+# text, or there is only a template for the editor.
+[ "$2" = "message" ] || exit 0
 
-    # Run commitkit in prepare-msg mode
-    # This will read any existing message and enhance it if needed
-    commitkit --prepare-msg "$ORIG_MSG" > "$1"
+# Replace the message only when commitkit succeeds, so that it is never lost.
+if command -v commitkit > /dev/null 2>&1; then
+    NEW_MSG=$(commitkit --prepare-msg="$(cat "$1")") && printf '%s\n' "$NEW_MSG" > "$1"
 fi
+exit 0
 "#;
 
         fs::write(&hook_path, hook_content).context("Failed to write prepare-commit-msg hook")?;
@@ -66,6 +118,7 @@ fi
 
     /// Install the CommitKit commit-msg hook for validation
     pub fn install_commit_msg_hook(&self) -> Result<()> {
+        self.check_hook_can_be_written("commit-msg")?;
         self.ensure_hook_directory()?;
 
         let hook_path = self.hooks_dir().join("commit-msg");
@@ -144,6 +197,25 @@ exit 0
     }
 }
 
+/// Matches the subject of a conventional commit: type, scope and description
+pub fn conventional_subject() -> regex::Regex {
+    regex::Regex::new(r"^(\w+)(?:\(([^()]+)\))?!?: (.+)$").unwrap()
+}
+
+/// Whether Git wrote this subject, and a prefix would only spoil it
+pub fn is_git_subject(subject: &str) -> bool {
+    [
+        "Merge ",
+        "Revert \"",
+        "Reapply \"",
+        "fixup! ",
+        "squash! ",
+        "amend! ",
+    ]
+    .iter()
+    .any(|start| subject.starts_with(start))
+}
+
 pub struct CommitMessageValidator {
     min_subject_length: usize,
     max_subject_length: usize,
@@ -215,12 +287,19 @@ impl CommitMessageValidator {
 
     /// Validate a commit message
     pub fn validate(&self, message: &str) -> Result<(), ValidationError> {
-        // Get the first line (subject line)
-        let subject = message.lines().next().unwrap_or("");
+        // Git removes blank lines and comments before the subject
+        let subject = message
+            .lines()
+            .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            .unwrap_or("");
+        if is_git_subject(subject) {
+            return Ok(());
+        }
 
         // Check if it follows the conventional commit format
-        let re = regex::Regex::new(r"^(\w+)(\(([\w-]+)\))?: (.+)$").unwrap();
-        let captures = re.captures(subject).ok_or(ValidationError::InvalidFormat)?;
+        let captures = conventional_subject()
+            .captures(subject)
+            .ok_or(ValidationError::InvalidFormat)?;
 
         // Validate commit type
         let commit_type = captures.get(1).unwrap().as_str();
@@ -229,17 +308,18 @@ impl CommitMessageValidator {
         }
 
         // Validate scope if required
-        if self.validate_scope && captures.get(3).is_none() {
+        if self.validate_scope && captures.get(2).is_none() {
             return Err(ValidationError::InvalidScope);
         }
 
         // Validate subject text
-        let subject_text = captures.get(4).unwrap().as_str();
-        if subject_text.len() < self.min_subject_length {
+        let subject_text = captures.get(3).unwrap().as_str();
+        let length = subject_text.chars().count();
+        if length < self.min_subject_length {
             return Err(ValidationError::SubjectTooShort);
         }
 
-        if subject_text.len() > self.max_subject_length {
+        if length > self.max_subject_length {
             return Err(ValidationError::SubjectTooLong);
         }
 
@@ -252,5 +332,69 @@ impl CommitMessageValidator {
             fs::read_to_string(path.as_ref()).map_err(|_| ValidationError::InvalidFormat)?;
 
         self.validate(&content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::setup_test_repo;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git").args(args).current_dir(dir).status();
+        assert!(status.unwrap().success(), "git {args:?}");
+    }
+
+    fn validate(message: &str) -> bool {
+        CommitMessageValidator::new().validate(message).is_ok()
+    }
+
+    #[test]
+    fn accepts_what_the_specification_allows() {
+        assert!(validate("feat!: drop the old parser"));
+        assert!(validate("fix(api/v2)!: handle empty input"));
+        assert!(validate("\n# a comment\nfix: handle empty input\n"));
+        assert!(!validate("handle empty input"));
+        assert!(!validate("fix(): handle empty input"));
+        assert!(!validate("# only a comment\n"));
+    }
+
+    #[test]
+    fn accepts_subjects_written_by_git() {
+        assert!(validate("Merge branch 'side'"));
+        assert!(validate("Revert \"feat: add a parser\""));
+        assert!(validate("fixup! feat: add a parser"));
+    }
+
+    #[test]
+    fn counts_characters_and_not_bytes() {
+        let validator = CommitMessageValidator::new().max_subject_length(10);
+        assert!(validator.validate("fix: éééééééééé").is_ok());
+        assert!(validator.validate("fix: ééééééééééé").is_err());
+    }
+
+    #[test]
+    fn keeps_a_hook_it_did_not_write() {
+        let repo = setup_test_repo();
+        let manager = GitHookManager::new(repo.path());
+        let hook = manager.hooks_dir().join("commit-msg");
+        fs::create_dir_all(manager.hooks_dir()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho mine\n").unwrap();
+
+        assert!(manager.install_hooks().is_err());
+        assert!(fs::read_to_string(&hook).unwrap().contains("echo mine"));
+        assert!(!manager.is_hook_installed("prepare-commit-msg"));
+
+        manager.remove_hook("commit-msg").unwrap();
+        manager.install_hooks().unwrap();
+        manager.install_hooks().expect("its own hooks are updated");
+    }
+
+    #[test]
+    fn installs_where_git_looks() {
+        let repo = setup_test_repo();
+        git(repo.path(), &["config", "core.hooksPath", ".husky"]);
+        GitHookManager::new(repo.path()).install_hooks().unwrap();
+        assert!(repo.path().join(".husky/commit-msg").exists());
     }
 }

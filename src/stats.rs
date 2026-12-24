@@ -47,7 +47,7 @@ impl CommitAnalyzer {
         let output_str = String::from_utf8_lossy(&output.stdout);
 
         // Compile regex once outside the loop
-        let re = regex::Regex::new(r"^(\w+)(?:\(([\w-]+)\))?: .+$").unwrap();
+        let re = crate::hooks::conventional_subject();
 
         // Process each commit
         for line in output_str.lines() {

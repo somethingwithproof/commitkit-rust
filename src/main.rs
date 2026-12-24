@@ -56,7 +56,7 @@ struct Args {
     validate: Option<String>,
 
     /// Prepare commit message (used by git hook)
-    #[clap(long)]
+    #[clap(long, allow_hyphen_values = true)]
     prepare_msg: Option<String>,
 
     /// Display language (e.g. en, de, ja, zh-CN, pt-BR)
@@ -88,7 +88,7 @@ fn main() {
 
     if let Err(err) = run(&raw_args, initial_locale) {
         let cat = initial_locale.catalog();
-        eprintln!("{}", fmt1(cat.err_prefix, "error", &err.to_string()));
+        eprintln!("{}", fmt1(cat.err_prefix, "error", &format!("{err:#}")));
         process::exit(1);
     }
 }
@@ -279,11 +279,7 @@ fn install_git_hooks(args: &Args, locale: Locale) -> Result<()> {
 
     // Install the hooks
     hook_manager
-        .install_prepare_commit_msg_hook()
-        .context(cat.err_install_prepare_hook)?;
-
-    hook_manager
-        .install_commit_msg_hook()
+        .install_hooks()
         .context(cat.err_install_commit_msg_hook)?;
 
     println!("{}", cat.msg_hooks_installed);
@@ -330,11 +326,21 @@ fn validate_commit_message(file_path: &str, config: &Config, locale: Locale) -> 
 
 /// Prepare a commit message for the git hook
 fn prepare_commit_message(message: &str, config: &Config) -> Result<()> {
-    // If the message already follows the conventional format, don't modify it
-    let re = regex::Regex::new(r"^(\w+)(\(([\w-]+)\))?: (.+)").unwrap();
-    if re.is_match(message) {
-        println!("{}", message);
-        return Ok(());
+    println!("{}", prepared_message(message, config));
+    Ok(())
+}
+
+fn prepared_message(message: &str, config: &Config) -> String {
+    // Keep conventional messages, messages from Git, and text without a
+    // subject, which is how Git's template for the editor starts. "# " starts
+    // a comment, but "#123" is an issue number.
+    let subject = message.lines().next().unwrap_or("");
+    if subject.trim().is_empty()
+        || subject.starts_with("# ")
+        || commitkit::hooks::is_git_subject(subject)
+        || commitkit::hooks::conventional_subject().is_match(subject)
+    {
+        return message.to_string();
     }
 
     // Otherwise, assume it's a regular message and format it as a conventional commit
@@ -349,14 +355,7 @@ fn prepare_commit_message(message: &str, config: &Config) -> Result<()> {
     let formatted = format!("{}: {}", default_prefix.title, message.trim());
 
     // Apply emoji if configured
-    let final_message = if config.use_emoji {
-        commitkit::emoji::apply_emoji(&default_prefix.title, &formatted, true)
-    } else {
-        formatted
-    };
-
-    println!("{}", final_message);
-    Ok(())
+    commitkit::emoji::apply_emoji(&default_prefix.title, &formatted, config.use_emoji)
 }
 
 /// Show commit statistics
@@ -457,7 +456,7 @@ fn create_template_commit_with_prompter(
         .unwrap_or_default();
 
     // Determine prefix and scope
-    let re_type = regex::Regex::new(r"^(\w+)(?:\(([\w-]+)\))?:").unwrap();
+    let re_type = regex::Regex::new(r"^(\w+)(?:\(([^()]+)\))?:").unwrap();
     let (prefix, scope) = if let Some(caps) = re_type.captures(&subject) {
         (
             caps.get(1)
@@ -613,6 +612,10 @@ mod tests {
     }
 
     fn init_git_repo() -> TempDir {
+        // A git hook that runs these tests must not lead them to its repository
+        for name in commitkit::hooks::REPOSITORY_VARIABLES {
+            std::env::remove_var(name);
+        }
         let dir = TempDir::new().expect("failed to create temp dir");
         assert!(Command::new("git")
             .args(["init"])
@@ -628,6 +631,13 @@ mod tests {
             .success());
         assert!(Command::new("git")
             .args(["config", "user.email", "test@example.com"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        // Never read or write the hooks this computer shares between repositories
+        assert!(Command::new("git")
+            .args(["config", "core.hooksPath", ".git/hooks"])
             .current_dir(dir.path())
             .status()
             .unwrap()
@@ -764,6 +774,27 @@ mod tests {
                 validation_error_message(commitkit::hooks::ValidationError::InvalidScope, locale),
                 cat.err_validation_scope
             );
+        }
+    }
+
+    #[test]
+    fn test_prepared_message_only_changes_plain_messages() {
+        let mut config = test_config();
+        config.use_emoji = false;
+        assert_eq!(
+            prepared_message("update the parser\n\nWhy", &config),
+            "chore: update the parser\n\nWhy"
+        );
+        for kept in [
+            "feat!: drop the old parser",
+            "fix(api/v2): handle empty input",
+            "Merge branch 'side'",
+            "Revert \"feat: add a parser\"",
+            "\n# Please enter the commit message for your changes.",
+            "# notes for me\nfeat: add a parser",
+            "",
+        ] {
+            assert_eq!(prepared_message(kept, &config), kept);
         }
     }
 

@@ -19,6 +19,10 @@ pub fn create_test_config(content: &str) -> (TempDir, PathBuf) {
 
 /// Test helper for creating a temporary git repository
 pub fn setup_test_repo() -> TempDir {
+    // A git hook that runs these tests must not lead them to its repository
+    for name in crate::hooks::REPOSITORY_VARIABLES {
+        std::env::remove_var(name);
+    }
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
 
     // Initialize git repo
@@ -48,6 +52,13 @@ pub fn setup_test_repo() -> TempDir {
         .current_dir(temp_dir.path())
         .status()
         .expect("Failed to disable git commit signing");
+
+    // Never read or write the hooks this computer shares between repositories
+    std::process::Command::new("git")
+        .args(["config", "core.hooksPath", ".git/hooks"])
+        .current_dir(temp_dir.path())
+        .status()
+        .expect("Failed to configure git hooks");
 
     temp_dir
 }

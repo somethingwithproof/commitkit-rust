@@ -133,6 +133,11 @@ fn comments_start_with_the_configured_character() {
     let output = commit_with_editor(&repo, &commented);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(repo.last_message(), "fix: repair the parser");
+
+    assert!(repo.git(&["config", "core.commentChar", "AUTO"]));
+    let commented = editor("# a comment\\nfix: repair it again\\n");
+    let output = commit_with_editor(&repo, &commented);
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
@@ -153,9 +158,15 @@ fn a_failed_install_changes_neither_hook() {
         let _ = fs::remove_file(&first);
         if let Some(content) = previous {
             fs::write(&first, content).unwrap();
+            // Turned off by its owner
+            fs::set_permissions(&first, fs::Permissions::from_mode(0o644)).unwrap();
         }
         assert!(!repo.install().status.success());
         assert_eq!(fs::read_to_string(&first).ok().as_deref(), previous);
+        if previous.is_some() {
+            let mode = fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
         assert_eq!(fs::read_to_string(&second).unwrap(), old);
     }
 }

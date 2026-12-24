@@ -71,23 +71,30 @@ impl GitHookManager {
     pub fn install_hooks(&self) -> Result<()> {
         self.check_hook_can_be_written("prepare-commit-msg")?;
         self.check_hook_can_be_written("commit-msg")?;
-        let first = self.hooks_dir().join("prepare-commit-msg");
-        let previous = fs::read(&first).ok();
-        self.install_prepare_commit_msg_hook()?;
-        self.install_commit_msg_hook().map_err(|error| {
-            // Do not leave a new hook next to an old or missing one
-            let undone = match previous {
-                Some(content) => fs::write(&first, content),
-                None => fs::remove_file(&first),
-            };
-            match undone {
-                Ok(()) => error,
-                Err(undo) => error.context(format!(
-                    "{} was installed and could not be undone: {undo}",
-                    first.display()
-                )),
-            }
-        })
+        let before = ["prepare-commit-msg", "commit-msg"].map(|name| self.saved_hook(name));
+        self.install_prepare_commit_msg_hook()
+            .and_then(|()| self.install_commit_msg_hook())
+            .map_err(|error| {
+                // Do not leave a new hook next to an old or missing one
+                let failed: Vec<String> = before
+                    .iter()
+                    .filter_map(|hook| hook.restore().err())
+                    .map(|undo| undo.to_string())
+                    .collect();
+                if failed.is_empty() {
+                    error
+                } else {
+                    error.context(format!("Could not undo it: {}", failed.join(", ")))
+                }
+            })
+    }
+
+    fn saved_hook(&self, hook_name: &str) -> SavedHook {
+        let path = self.hooks_dir().join(hook_name);
+        let state = fs::read(&path)
+            .and_then(|content| Ok((content, fs::metadata(&path)?.permissions())))
+            .ok();
+        SavedHook { path, state }
     }
 
     /// The text that starts a comment in this repository's commit messages
@@ -101,7 +108,7 @@ impl GitHookManager {
             .ok()
             .and_then(|output| String::from_utf8(output.stdout).ok())
             .and_then(|text| Some(text.lines().last()?.split_once(' ')?.1.to_string()))
-            .filter(|prefix| !prefix.is_empty() && prefix != "auto")
+            .filter(|prefix| !prefix.is_empty() && !prefix.eq_ignore_ascii_case("auto"))
             .unwrap_or_else(|| "#".to_string())
     }
 
@@ -258,6 +265,32 @@ exit 0
                 return None;
             }
         }
+    }
+}
+
+/// A hook as it was before an installation
+struct SavedHook {
+    path: PathBuf,
+    state: Option<(Vec<u8>, fs::Permissions)>,
+}
+
+impl SavedHook {
+    /// Put back the content and the permissions, but touch only what changed
+    fn restore(&self) -> std::io::Result<()> {
+        let Some((content, permissions)) = &self.state else {
+            return if self.path.exists() {
+                fs::remove_file(&self.path)
+            } else {
+                Ok(())
+            };
+        };
+        if fs::read(&self.path).ok().as_ref() != Some(content) {
+            fs::write(&self.path, content)?;
+        }
+        if fs::metadata(&self.path)?.permissions() != *permissions {
+            fs::set_permissions(&self.path, permissions.clone())?;
+        }
+        Ok(())
     }
 }
 

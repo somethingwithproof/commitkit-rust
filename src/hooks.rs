@@ -3,10 +3,11 @@
 
 use anyhow::{Context, Result};
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Variables with which git tells its hooks what repository they run in
 pub const REPOSITORY_VARIABLES: [&str; 5] = [
@@ -71,8 +72,30 @@ impl GitHookManager {
     pub fn install_hooks(&self) -> Result<()> {
         self.check_hook_can_be_written("prepare-commit-msg")?;
         self.check_hook_can_be_written("commit-msg")?;
-        self.install_prepare_commit_msg_hook()?;
-        self.install_commit_msg_hook()
+        let before = ["prepare-commit-msg", "commit-msg"].map(|name| self.saved_hook(name));
+        self.install_prepare_commit_msg_hook()
+            .and_then(|()| self.install_commit_msg_hook())
+            .map_err(|error| {
+                // Do not leave a new hook next to an old or missing one
+                let failed: Vec<String> = before
+                    .iter()
+                    .filter_map(|hook| hook.restore().err())
+                    .map(|undo| undo.to_string())
+                    .collect();
+                if failed.is_empty() {
+                    error
+                } else {
+                    error.context(format!("Could not undo it: {}", failed.join(", ")))
+                }
+            })
+    }
+
+    fn saved_hook(&self, hook_name: &str) -> SavedHook {
+        let path = self.hooks_dir().join(hook_name);
+        let state = fs::read(&path)
+            .and_then(|content| Ok((content, fs::metadata(&path)?.permissions())))
+            .ok();
+        SavedHook { path, state }
     }
 
     /// Refuse to replace someone else's hook or to change other repositories
@@ -231,6 +254,47 @@ exit 0
     }
 }
 
+/// The message as Git cleans it up, which depends on its version and settings
+fn without_comments(message: &str) -> Option<String> {
+    let mut git = Command::new("git")
+        .args(["stripspace", "--strip-comments"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    // Git reads everything before it answers. Dropping the pipe ends the input.
+    git.stdin.take()?.write_all(message.as_bytes()).ok()?;
+    let output = git.wait_with_output().ok()?;
+    output.status.success().then_some(())?;
+    String::from_utf8(output.stdout).ok()
+}
+
+/// A hook as it was before an installation
+struct SavedHook {
+    path: PathBuf,
+    state: Option<(Vec<u8>, fs::Permissions)>,
+}
+
+impl SavedHook {
+    /// Put back the content and the permissions, but touch only what changed
+    fn restore(&self) -> std::io::Result<()> {
+        let Some((content, permissions)) = &self.state else {
+            return if self.path.exists() {
+                fs::remove_file(&self.path)
+            } else {
+                Ok(())
+            };
+        };
+        if fs::read(&self.path).ok().as_ref() != Some(content) {
+            fs::write(&self.path, content)?;
+        }
+        if fs::metadata(&self.path)?.permissions() != *permissions {
+            fs::set_permissions(&self.path, permissions.clone())?;
+        }
+        Ok(())
+    }
+}
+
 /// Keep what a user may have added to a hook that is about to be updated
 fn keep_changed_copy(hook_path: &Path, new_content: &str) -> Result<()> {
     let old = match fs::read(hook_path) {
@@ -342,6 +406,10 @@ impl CommitMessageValidator {
             .lines()
             .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
             .unwrap_or("");
+        self.validate_subject(subject)
+    }
+
+    fn validate_subject(&self, subject: &str) -> Result<(), ValidationError> {
         if is_git_subject(subject) {
             return Ok(());
         }
@@ -385,7 +453,10 @@ impl CommitMessageValidator {
         let content =
             fs::read_to_string(path.as_ref()).map_err(|_| ValidationError::InvalidFormat)?;
 
-        self.validate(&content)
+        match without_comments(&content) {
+            Some(message) => self.validate_subject(message.lines().next().unwrap_or("")),
+            None => self.validate(&content),
+        }
     }
 }
 

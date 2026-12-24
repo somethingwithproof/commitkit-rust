@@ -9,6 +9,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -118,6 +119,56 @@ fn messages_written_in_the_editor() {
 
     let editor = write("no type at all");
     assert!(!commit_with_editor(&repo, &editor).status.success());
+}
+
+#[test]
+fn comments_start_with_the_configured_character() {
+    let repo = installed();
+    let editor = |text: &str| format!("sh -c 'printf \"{text}\" > \"$1\"' --");
+    let hidden = editor("#123 no type\\n\\nfix: repair the parser\\n");
+    let commented = editor("; a comment\\nfix: repair the parser\\n");
+
+    assert!(repo.git(&["config", "core.commentChar", ";"]));
+    assert!(!commit_with_editor(&repo, &hidden).status.success());
+    let output = commit_with_editor(&repo, &commented);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(repo.last_message(), "fix: repair the parser");
+
+    assert!(repo.git(&["config", "core.commentChar", "AUTO"]));
+    let commented = editor("# a comment\\nfix: repair it again\\n");
+    let output = commit_with_editor(&repo, &commented);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_failed_install_changes_neither_hook() {
+    let repo = Repo::new();
+    let hooks = repo.dir.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let first = hooks.join("prepare-commit-msg");
+    let second = hooks.join("commit-msg");
+    let old = "#!/bin/sh\n# CommitKit old hook\n";
+    fs::write(&second, old).unwrap();
+    fs::set_permissions(&second, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&second).is_ok() {
+        return; // root can write to every file
+    }
+
+    for previous in [None, Some(old)] {
+        let _ = fs::remove_file(&first);
+        if let Some(content) = previous {
+            fs::write(&first, content).unwrap();
+            // Turned off by its owner
+            fs::set_permissions(&first, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(!repo.install().status.success());
+        assert_eq!(fs::read_to_string(&first).ok().as_deref(), previous);
+        if previous.is_some() {
+            let mode = fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+        assert_eq!(fs::read_to_string(&second).unwrap(), old);
+    }
 }
 
 fn commit_with_editor(repo: &Repo, editor: &str) -> Output {

@@ -3,7 +3,8 @@
 
 name: "Pull Request Labeler"
 on:
-  pull_request_target:
+  # GitHub blocks pull_request_target on public repositories by default.
+  pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
 
@@ -15,6 +16,8 @@ concurrency:
 
 jobs:
   triage:
+    # Pull requests from forks get a token that cannot add labels.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       pull-requests: write

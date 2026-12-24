@@ -17,6 +17,15 @@ pub const REPOSITORY_VARIABLES: [&str; 5] = [
     "GIT_PREFIX",
 ];
 
+/// Start of both hooks
+const KEEP_MESSAGES_FROM_GIT: &str = r#"# Keep the messages of merges, and of commits that Git replays or combines.
+git_dir=$(git rev-parse --git-dir)
+for state in MERGE_HEAD SQUASH_MSG CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    [ ! -e "$git_dir/$state" ] || exit 0
+done
+
+"#;
+
 pub struct GitHookManager {
     repo_path: PathBuf,
 }
@@ -113,10 +122,6 @@ impl GitHookManager {
 
     /// Install the CommitKit prepare-commit-msg hook
     pub fn install_prepare_commit_msg_hook(&self) -> Result<()> {
-        self.check_hook_can_be_written("prepare-commit-msg")?;
-        self.ensure_hook_directory()?;
-
-        let hook_path = self.hooks_dir().join("prepare-commit-msg");
         let hook_content = r#"#!/bin/sh
 # CommitKit prepare-commit-msg hook
 #
@@ -127,12 +132,7 @@ impl GitHookManager {
 # text, or there is only a template for the editor.
 [ "$2" = "message" ] || exit 0
 
-# Keep the messages of merges, and of commits that Git replays or combines.
-git_dir=$(git rev-parse --git-dir)
-for state in MERGE_HEAD SQUASH_MSG CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
-    [ ! -e "$git_dir/$state" ] || exit 0
-done
-
+@KEEP@
 # Replace the message only when commitkit succeeds, so that it is never lost.
 if command -v commitkit > /dev/null 2>&1; then
     NEW_MSG=$(commitkit --prepare-msg="$(cat "$1")") && printf '%s\n' "$NEW_MSG" > "$1"
@@ -140,26 +140,11 @@ fi
 exit 0
 "#;
 
-        keep_changed_copy(&hook_path, hook_content)?;
-        fs::write(&hook_path, hook_content).context("Failed to write prepare-commit-msg hook")?;
-
-        // Make the hook executable
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&hook_path)?.permissions();
-            perms.set_mode(0o755); // rwxr-xr-x
-            fs::set_permissions(&hook_path, perms).context("Failed to set hook permissions")?;
-        }
-
-        Ok(())
+        self.write_hook("prepare-commit-msg", hook_content)
     }
 
     /// Install the CommitKit commit-msg hook for validation
     pub fn install_commit_msg_hook(&self) -> Result<()> {
-        self.check_hook_can_be_written("commit-msg")?;
-        self.ensure_hook_directory()?;
-
-        let hook_path = self.hooks_dir().join("commit-msg");
         let hook_content = r#"#!/bin/sh
 # CommitKit commit-msg hook
 #
@@ -167,12 +152,7 @@ exit 0
 # that has the commit message. The hook should exit with non-zero status after
 # modifying the message file if it wants to stop the commit.
 
-# Keep the messages of merges, and of commits that Git replays or combines.
-git_dir=$(git rev-parse --git-dir)
-for state in MERGE_HEAD SQUASH_MSG CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
-    [ ! -e "$git_dir/$state" ] || exit 0
-done
-
+@KEEP@
 # If commitkit is installed and available, use it to validate the commit message
 if command -v commitkit > /dev/null 2>&1; then
     # Validate the commit message
@@ -184,8 +164,17 @@ fi
 exit 0
 "#;
 
-        keep_changed_copy(&hook_path, hook_content)?;
-        fs::write(&hook_path, hook_content).context("Failed to write commit-msg hook")?;
+        self.write_hook("commit-msg", hook_content)
+    }
+
+    fn write_hook(&self, hook_name: &str, template: &str) -> Result<()> {
+        self.check_hook_can_be_written(hook_name)?;
+        self.ensure_hook_directory()?;
+
+        let hook_path = self.hooks_dir().join(hook_name);
+        let content = template.replace("@KEEP@\n", KEEP_MESSAGES_FROM_GIT);
+        keep_changed_copy(&hook_path, &content)?;
+        fs::write(&hook_path, content).context(format!("Failed to write {hook_name} hook"))?;
 
         // Make the hook executable
         #[cfg(unix)]

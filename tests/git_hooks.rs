@@ -37,13 +37,19 @@ impl Repo {
     fn command(&self, program: &str, args: &[&str], dir: &Path) -> Output {
         let bin = Path::new(env!("CARGO_BIN_EXE_commitkit")).parent().unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        Command::new(program)
+        let mut command = Command::new(program);
+        for name in commitkit::hooks::REPOSITORY_VARIABLES {
+            command.env_remove(name);
+        }
+        command
             .args(args)
             .current_dir(dir)
             .env("PATH", path)
             .env("HOME", self.home.path())
             .env("GIT_CONFIG_GLOBAL", self.home.path().join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
             .env("GIT_EDITOR", "true")
             .env("LC_ALL", "C")
             .output()
@@ -83,6 +89,7 @@ fn messages_given_on_the_command_line() {
     for (given, committed) in [
         ("update the parser", "chore: 🧹 update the parser"),
         ("- drop the old thing", "chore: 🧹 - drop the old thing"),
+        ("#123 update the parser", "chore: 🧹 #123 update the parser"),
         ("feat: add an option\n\nWhy", "feat: add an option\n\nWhy"),
         ("feat!: drop the old parser", "feat!: drop the old parser"),
         ("fix(api/v2): accept nothing", "fix(api/v2): accept nothing"),
@@ -162,4 +169,115 @@ fn leaves_hooks_shared_by_all_repositories_alone() {
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("core.hooksPath"), "{message}");
     assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+}
+
+#[test]
+fn a_relative_shared_path_belongs_to_the_repository() {
+    let repo = Repo::new();
+    repo.git(&["config", "--global", "core.hooksPath", ".hooks"]);
+    assert!(repo.install().status.success());
+    assert!(repo.dir.join(".hooks/commit-msg").exists());
+}
+
+#[test]
+fn ignores_the_repository_of_a_running_hook() {
+    let (repo, other) = (Repo::new(), Repo::new());
+    let script = "GIT_DIR=$1/.git commitkit --install-hooks";
+    let output = repo.command(
+        "sh",
+        &["-c", script, "sh", other.dir.to_str().unwrap()],
+        &repo.dir,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(repo.dir.join(".git/hooks/commit-msg").exists());
+    assert!(!other.dir.join(".git/hooks/commit-msg").exists());
+}
+
+#[test]
+fn keeps_messages_of_replayed_and_combined_commits() {
+    let repo = Repo::new();
+    repo.git(&["config", "core.commentChar", ";"]);
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    for name in ["one", "two"] {
+        fs::write(repo.dir.join(name), name).unwrap();
+        repo.git(&["add", name]);
+        repo.commit(&["-m", &format!("Old style {name}")]);
+    }
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "Move main"]);
+    assert!(repo.install().status.success());
+
+    repo.git(&["checkout", "-q", "-b", "picked"]);
+    assert!(repo.git(&["cherry-pick", "side"]));
+    assert_eq!(repo.last_message(), "Old style two");
+
+    repo.git(&["checkout", "-q", "-b", "merged", "main"]);
+    assert!(repo.git(&["merge", "--no-ff", "-m", "Bring in the side", "side"]));
+    assert_eq!(repo.last_message(), "Bring in the side");
+
+    repo.git(&["checkout", "-q", "-b", "squashed", "main"]);
+    repo.git(&["merge", "--squash", "side"]);
+    assert!(repo.git(&["commit", "--no-edit"]));
+    assert!(repo.last_message().starts_with("Squashed commit"));
+
+    repo.git(&["checkout", "-q", "side"]);
+    assert!(repo.git(&["rebase", "main"]));
+    assert_eq!(repo.last_message(), "Old style two");
+
+    let squash = "GIT_SEQUENCE_EDITOR='sed -i.bak 2s/pick/squash/' git rebase -i main";
+    let output = repo.command("sh", &["-c", squash], &repo.dir);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(repo.last_message(), "Old style one\n\nOld style two");
+
+    // Afterwards the hooks work as before
+    let message = repo.commit(&["-m", "update the parser"]);
+    assert_eq!(message.as_deref(), Some("chore: 🧹 update the parser"));
+}
+
+#[test]
+fn the_hook_leaves_the_message_when_it_should_not_change_it() {
+    let repo = installed();
+    let file = repo.dir.join("message");
+    fs::write(&file, "update the parser\n").unwrap();
+    let hook = repo.dir.join(".git/hooks/prepare-commit-msg");
+    let hook = hook.to_str().unwrap();
+    let text = || fs::read_to_string(&file).unwrap();
+
+    repo.command(hook, &["message", "template"], &repo.dir);
+    assert_eq!(text(), "update the parser\n");
+
+    let fake = repo.home.path().join("fake");
+    fs::create_dir(&fake).unwrap();
+    let failing = "printf '#!/bin/sh\nexit 1\n' > \"$1/commitkit\"; chmod +x \"$1/commitkit\"; \
+                   PATH=$1:$PATH \"$2\" message message";
+    let output = repo.command(
+        "sh",
+        &["-c", failing, "sh", fake.to_str().unwrap(), hook],
+        &repo.dir,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(text(), "update the parser\n");
+
+    repo.command(hook, &["message", "message"], &repo.dir);
+    assert_eq!(text(), "chore: 🧹 update the parser\n");
+}
+
+#[test]
+fn does_not_write_through_a_link() {
+    let repo = Repo::new();
+    let outside = repo.home.path().join("outside");
+    let hook = repo.dir.join(".git/hooks/commit-msg");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &hook).unwrap();
+    assert!(!repo.install().status.success());
+    assert!(!outside.exists());
+}
+
+#[test]
+fn the_added_emoji_does_not_make_a_subject_too_long() {
+    let repo = installed();
+    let subject = "a".repeat(72);
+    let message = repo.commit(&["-m", &subject]);
+    assert_eq!(message, Some(format!("chore: 🧹 {subject}")));
+    assert_eq!(repo.commit(&["-m", &"a".repeat(73)]), None);
 }

@@ -8,6 +8,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Variables with which git tells its hooks what repository they run in
+pub const REPOSITORY_VARIABLES: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
 pub struct GitHookManager {
     repo_path: PathBuf,
 }
@@ -28,10 +37,20 @@ impl GitHookManager {
             .unwrap_or_else(|| self.repo_path.join(".git").join("hooks"))
     }
 
+    /// Git in this repository, even when a hook of another one runs commitkit
+    fn git(&self) -> Command {
+        let mut git = Command::new("git");
+        git.current_dir(&self.repo_path);
+        for name in REPOSITORY_VARIABLES {
+            git.env_remove(name);
+        }
+        git
+    }
+
     fn git_path(&self, name: &str) -> Option<PathBuf> {
-        let output = Command::new("git")
+        let output = self
+            .git()
             .args(["rev-parse", "--git-path", name])
-            .current_dir(&self.repo_path)
             .output()
             .ok()
             .filter(|output| output.status.success())?;
@@ -39,7 +58,7 @@ impl GitHookManager {
         Some(self.repo_path.join(path.trim_end_matches(['\r', '\n'])))
     }
 
-    /// Install both hooks, or neither when one of them cannot be installed
+    /// Install both hooks, after checking that neither replaces someone else's
     pub fn install_hooks(&self) -> Result<()> {
         self.check_hook_can_be_written("prepare-commit-msg")?;
         self.check_hook_can_be_written("commit-msg")?;
@@ -50,12 +69,17 @@ impl GitHookManager {
     /// Refuse to replace someone else's hook or to change other repositories
     fn check_hook_can_be_written(&self, hook_name: &str) -> Result<()> {
         let hooks_dir = self.hooks_dir();
-        let shared = Command::new("git")
+        // A relative path is a different folder in every repository
+        let shared = self
+            .git()
             .args(["config", "--show-scope", "--get", "core.hooksPath"])
-            .current_dir(&self.repo_path)
             .output()
-            .is_ok_and(|output| {
-                output.stdout.starts_with(b"global") || output.stdout.starts_with(b"system")
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .is_some_and(|line| {
+                line.split_once('\t').is_some_and(|(scope, path)| {
+                    matches!(scope, "global" | "system") && path.starts_with(['/', '~'])
+                })
             });
         if shared {
             anyhow::bail!(
@@ -66,6 +90,12 @@ impl GitHookManager {
         }
 
         let hook_path = hooks_dir.join(hook_name);
+        if hook_path.is_symlink() {
+            anyhow::bail!(
+                "{} is a link to another file. Add commitkit to that file by hand",
+                hook_path.display()
+            );
+        }
         if hook_path.exists() && !fs::read_to_string(&hook_path)?.contains("# CommitKit ") {
             anyhow::bail!(
                 "{} already exists. Move it away, or add commitkit to it by hand",
@@ -96,6 +126,12 @@ impl GitHookManager {
 # text, or there is only a template for the editor.
 [ "$2" = "message" ] || exit 0
 
+# Keep the messages of merges, and of commits that Git replays or combines.
+git_dir=$(git rev-parse --git-dir)
+for state in MERGE_HEAD SQUASH_MSG CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    [ ! -e "$git_dir/$state" ] || exit 0
+done
+
 # Replace the message only when commitkit succeeds, so that it is never lost.
 if command -v commitkit > /dev/null 2>&1; then
     NEW_MSG=$(commitkit --prepare-msg="$(cat "$1")") && printf '%s\n' "$NEW_MSG" > "$1"
@@ -103,6 +139,7 @@ fi
 exit 0
 "#;
 
+        keep_changed_copy(&hook_path, hook_content)?;
         fs::write(&hook_path, hook_content).context("Failed to write prepare-commit-msg hook")?;
 
         // Make the hook executable
@@ -129,6 +166,12 @@ exit 0
 # that has the commit message. The hook should exit with non-zero status after
 # modifying the message file if it wants to stop the commit.
 
+# Keep the messages of merges, and of commits that Git replays or combines.
+git_dir=$(git rev-parse --git-dir)
+for state in MERGE_HEAD SQUASH_MSG CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    [ ! -e "$git_dir/$state" ] || exit 0
+done
+
 # If commitkit is installed and available, use it to validate the commit message
 if command -v commitkit > /dev/null 2>&1; then
     # Validate the commit message
@@ -140,6 +183,7 @@ fi
 exit 0
 "#;
 
+        keep_changed_copy(&hook_path, hook_content)?;
         fs::write(&hook_path, hook_content).context("Failed to write commit-msg hook")?;
 
         // Make the hook executable
@@ -195,6 +239,15 @@ exit 0
             }
         }
     }
+}
+
+/// Keep what a user may have added to a hook that is about to be updated
+fn keep_changed_copy(hook_path: &Path, new_content: &str) -> Result<()> {
+    if fs::read_to_string(hook_path).is_ok_and(|old| old != new_content) {
+        fs::copy(hook_path, hook_path.with_extension("old"))
+            .context("Failed to keep a copy of the old hook")?;
+    }
+    Ok(())
 }
 
 /// Matches the subject of a conventional commit: type, scope and description
@@ -313,7 +366,11 @@ impl CommitMessageValidator {
         }
 
         // Validate subject text
+        // The emoji that commitkit adds does not count
         let subject_text = captures.get(3).unwrap().as_str();
+        let subject_text = crate::emoji::get_emoji_for_type(commit_type)
+            .and_then(|emoji| subject_text.strip_prefix(emoji))
+            .map_or(subject_text, str::trim_start);
         let length = subject_text.chars().count();
         if length < self.min_subject_length {
             return Err(ValidationError::SubjectTooShort);
@@ -341,7 +398,7 @@ mod tests {
     use crate::tests::setup_test_repo;
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git").args(args).current_dir(dir).status();
+        let status = GitHookManager::new(dir).git().args(args).status();
         assert!(status.unwrap().success(), "git {args:?}");
     }
 
@@ -387,7 +444,10 @@ mod tests {
 
         manager.remove_hook("commit-msg").unwrap();
         manager.install_hooks().unwrap();
+        fs::write(&hook, "#!/bin/sh\n# CommitKit commit-msg hook\nmine\n").unwrap();
         manager.install_hooks().expect("its own hooks are updated");
+        let kept = fs::read_to_string(hook.with_extension("old")).unwrap();
+        assert!(kept.contains("mine"));
     }
 
     #[test]

@@ -49,7 +49,7 @@ impl ChangelogManager {
         let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let entry = self.format_entry(commit_type, scope, subject, body);
 
-        // New entries never go into the section of a finished release
+        // Without a version, entries never go into the section of a finished release
         let section = self.version.as_deref().unwrap_or("Unreleased");
         if let Some(i) = lines.iter().position(|line| is_section(line, section)) {
             lines.splice(i + 1..i + 1, [String::new(), entry]);
@@ -174,9 +174,14 @@ impl ChangelogManager {
 /// Whether a line is the header of a section, such as `## 1.0.0 (2026-01-31)`
 /// or `## [1.0.0] - 2026-01-31`
 fn is_section(line: &str, name: &str) -> bool {
-    line.strip_prefix("## ")
-        .and_then(|title| title.split_whitespace().next())
-        .is_some_and(|word| word.trim_matches(['[', ']']).eq_ignore_ascii_case(name))
+    line.trim_start_matches('\u{feff}')
+        .strip_prefix("## ")
+        .map(|title| title.trim_start_matches([' ', '[', '\\']))
+        .and_then(|title| Some((title.get(..name.len())?, &title[name.len()..])))
+        .is_some_and(|(title, rest)| {
+            title.eq_ignore_ascii_case(name)
+                && !rest.starts_with(|c: char| c.is_alphanumeric() || ".-+".contains(c))
+        })
 }
 
 #[cfg(test)]
@@ -217,6 +222,8 @@ mod tests {
             "## Unreleased",
             "## [Unreleased]",
             "## Unreleased (2026-01-31)",
+            "## \\[Unreleased\\]",
+            "## [Unreleased](https://example.com/compare)",
         ] {
             assert_eq!(
                 changed(&format!("# Changelog\n\n{header}\n\n- old\n"), add),

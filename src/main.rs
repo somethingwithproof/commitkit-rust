@@ -332,10 +332,9 @@ fn prepare_commit_message(message: &str, config: &Config) -> Result<()> {
 
 fn prepared_message(message: &str, config: &Config) -> String {
     // Keep conventional messages, messages from Git, and text without a
-    // subject, which is a template for the editor or a canceled commit.
+    // subject, which is how Git's template for the editor starts.
     let subject = message.lines().next().unwrap_or("");
     if subject.trim().is_empty()
-        || subject.starts_with('#')
         || commitkit::hooks::is_git_subject(subject)
         || commitkit::hooks::conventional_subject().is_match(subject)
     {
@@ -455,7 +454,7 @@ fn create_template_commit_with_prompter(
         .unwrap_or_default();
 
     // Determine prefix and scope
-    let re_type = regex::Regex::new(r"^(\w+)(?:\(([\w-]+)\))?:").unwrap();
+    let re_type = regex::Regex::new(r"^(\w+)(?:\(([^()]+)\))?:").unwrap();
     let (prefix, scope) = if let Some(caps) = re_type.captures(&subject) {
         (
             caps.get(1)
@@ -611,6 +610,10 @@ mod tests {
     }
 
     fn init_git_repo() -> TempDir {
+        // A git hook that runs these tests must not lead them to its repository
+        for name in commitkit::hooks::REPOSITORY_VARIABLES {
+            std::env::remove_var(name);
+        }
         let dir = TempDir::new().expect("failed to create temp dir");
         assert!(Command::new("git")
             .args(["init"])
@@ -786,7 +789,6 @@ mod tests {
             "Merge branch 'side'",
             "Revert \"feat: add a parser\"",
             "\n# Please enter the commit message for your changes.",
-            "# Please enter the commit message for your changes.",
             "",
         ] {
             assert_eq!(prepared_message(kept, &config), kept);

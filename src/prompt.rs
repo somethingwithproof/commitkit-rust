@@ -59,7 +59,7 @@ impl TerminalPrompter {
         let cat = self.locale.catalog();
         if input.trim().is_empty() {
             Err(cat.err_subject_empty)
-        } else if input.len() > max_length {
+        } else if input.chars().count() > max_length {
             Err(cat.err_subject_too_long)
         } else {
             Ok(())

@@ -332,9 +332,11 @@ fn prepare_commit_message(message: &str, config: &Config) -> Result<()> {
 
 fn prepared_message(message: &str, config: &Config) -> String {
     // Keep conventional messages, messages from Git, and text without a
-    // subject, which is how Git's template for the editor starts.
+    // subject, which is how Git's template for the editor starts. "# " starts
+    // a comment, but "#123" is an issue number.
     let subject = message.lines().next().unwrap_or("");
     if subject.trim().is_empty()
+        || subject.starts_with("# ")
         || commitkit::hooks::is_git_subject(subject)
         || commitkit::hooks::conventional_subject().is_match(subject)
     {
@@ -789,6 +791,7 @@ mod tests {
             "Merge branch 'side'",
             "Revert \"feat: add a parser\"",
             "\n# Please enter the commit message for your changes.",
+            "# notes for me\nfeat: add a parser",
             "",
         ] {
             assert_eq!(prepared_message(kept, &config), kept);

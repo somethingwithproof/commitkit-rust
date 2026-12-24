@@ -78,7 +78,8 @@ impl GitHookManager {
             .and_then(|output| String::from_utf8(output.stdout).ok())
             .is_some_and(|line| {
                 line.split_once('\t').is_some_and(|(scope, path)| {
-                    matches!(scope, "global" | "system") && path.starts_with(['/', '~'])
+                    matches!(scope, "global" | "system")
+                        && (path.starts_with(['/', '~']) || path.starts_with(".."))
                 })
             });
         if shared {
@@ -243,10 +244,17 @@ exit 0
 
 /// Keep what a user may have added to a hook that is about to be updated
 fn keep_changed_copy(hook_path: &Path, new_content: &str) -> Result<()> {
-    if fs::read_to_string(hook_path).is_ok_and(|old| old != new_content) {
-        fs::copy(hook_path, hook_path.with_extension("old"))
-            .context("Failed to keep a copy of the old hook")?;
-    }
+    let old = match fs::read(hook_path) {
+        Ok(old) if old != new_content.as_bytes() => old,
+        _ => return Ok(()),
+    };
+    // Never replace an earlier copy, or a file that a link points to
+    let copy = (1..)
+        .map(|n| hook_path.with_extension(format!("old{n}")))
+        .find(|copy| !copy.exists() && !copy.is_symlink())
+        .context("No free name for a copy of the old hook")?;
+    fs::write(&copy, old).context("Failed to keep a copy of the old hook")?;
+    eprintln!("The previous hook was saved as {}", copy.display());
     Ok(())
 }
 
@@ -444,10 +452,12 @@ mod tests {
 
         manager.remove_hook("commit-msg").unwrap();
         manager.install_hooks().unwrap();
-        fs::write(&hook, "#!/bin/sh\n# CommitKit commit-msg hook\nmine\n").unwrap();
-        manager.install_hooks().expect("its own hooks are updated");
-        let kept = fs::read_to_string(hook.with_extension("old")).unwrap();
-        assert!(kept.contains("mine"));
+        for (added, copy) in [("first", "old1"), ("second", "old2")] {
+            fs::write(&hook, format!("# CommitKit commit-msg hook\n{added}\n")).unwrap();
+            manager.install_hooks().expect("its own hooks are updated");
+            let kept = fs::read_to_string(hook.with_extension(copy)).unwrap();
+            assert!(kept.contains(added));
+        }
     }
 
     #[test]

@@ -71,8 +71,38 @@ impl GitHookManager {
     pub fn install_hooks(&self) -> Result<()> {
         self.check_hook_can_be_written("prepare-commit-msg")?;
         self.check_hook_can_be_written("commit-msg")?;
+        let first = self.hooks_dir().join("prepare-commit-msg");
+        let previous = fs::read(&first).ok();
         self.install_prepare_commit_msg_hook()?;
-        self.install_commit_msg_hook()
+        self.install_commit_msg_hook().map_err(|error| {
+            // Do not leave a new hook next to an old or missing one
+            let undone = match previous {
+                Some(content) => fs::write(&first, content),
+                None => fs::remove_file(&first),
+            };
+            match undone {
+                Ok(()) => error,
+                Err(undo) => error.context(format!(
+                    "{} was installed and could not be undone: {undo}",
+                    first.display()
+                )),
+            }
+        })
+    }
+
+    /// The text that starts a comment in this repository's commit messages
+    pub fn comment_prefix(&self) -> String {
+        // Git uses the last of these. With "auto" it picks a character for each
+        // message, and "#" is its first choice.
+        Command::new("git")
+            .current_dir(&self.repo_path)
+            .args(["config", "--get-regexp", r"^core\.comment(char|string)$"])
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|text| Some(text.lines().last()?.split_once(' ')?.1.to_string()))
+            .filter(|prefix| !prefix.is_empty() && prefix != "auto")
+            .unwrap_or_else(|| "#".to_string())
     }
 
     /// Refuse to replace someone else's hook or to change other repositories
@@ -271,6 +301,7 @@ pub struct CommitMessageValidator {
     max_subject_length: usize,
     required_types: Vec<String>,
     validate_scope: bool,
+    comment_prefix: String,
 }
 
 impl Default for CommitMessageValidator {
@@ -292,6 +323,7 @@ impl Default for CommitMessageValidator {
                 "revert".to_string(),
             ],
             validate_scope: false,
+            comment_prefix: "#".to_string(),
         }
     }
 }
@@ -335,12 +367,18 @@ impl CommitMessageValidator {
         self
     }
 
+    /// Set the text that starts a comment, which Git removes from messages
+    pub fn comment_prefix(mut self, prefix: String) -> Self {
+        self.comment_prefix = prefix;
+        self
+    }
+
     /// Validate a commit message
     pub fn validate(&self, message: &str) -> Result<(), ValidationError> {
         // Git removes blank lines and comments before the subject
         let subject = message
             .lines()
-            .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            .find(|line| !line.trim().is_empty() && !line.starts_with(&self.comment_prefix))
             .unwrap_or("");
         if is_git_subject(subject) {
             return Ok(());

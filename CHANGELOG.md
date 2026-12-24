@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Prepare releases through a pull request so protected branches can publish a version that matches the CLI.
+- When one of the two hooks cannot be written, installation puts the other one back as it was.
+- Validation follows Git's `core.commentChar` and `core.commentString` settings.
 
 ## 1.0.0 (2026-07-20)
 

@@ -313,8 +313,7 @@ fn validate_commit_message(file_path: &str, config: &Config, locale: Locale) -> 
     let validator = commitkit::hooks::CommitMessageValidator::new()
         .min_subject_length(config.min_subject_len)
         .max_subject_length(config.max_subject_len)
-        .required_types(config.prefixes.iter().map(|p| p.title.clone()).collect())
-        .comment_prefix(commitkit::hooks::GitHookManager::new(".").comment_prefix());
+        .required_types(config.prefixes.iter().map(|p| p.title.clone()).collect());
 
     match validator.validate_file(file_path) {
         Ok(_) => {

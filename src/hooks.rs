@@ -3,10 +3,11 @@
 
 use anyhow::{Context, Result};
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Variables with which git tells its hooks what repository they run in
 pub const REPOSITORY_VARIABLES: [&str; 5] = [
@@ -95,21 +96,6 @@ impl GitHookManager {
             .and_then(|content| Ok((content, fs::metadata(&path)?.permissions())))
             .ok();
         SavedHook { path, state }
-    }
-
-    /// The text that starts a comment in this repository's commit messages
-    pub fn comment_prefix(&self) -> String {
-        // Git uses the last of these. With "auto" it picks a character for each
-        // message, and "#" is its first choice.
-        Command::new("git")
-            .current_dir(&self.repo_path)
-            .args(["config", "--get-regexp", r"^core\.comment(char|string)$"])
-            .output()
-            .ok()
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .and_then(|text| Some(text.lines().last()?.split_once(' ')?.1.to_string()))
-            .filter(|prefix| !prefix.is_empty() && !prefix.eq_ignore_ascii_case("auto"))
-            .unwrap_or_else(|| "#".to_string())
     }
 
     /// Refuse to replace someone else's hook or to change other repositories
@@ -268,6 +254,21 @@ exit 0
     }
 }
 
+/// The message as Git cleans it up, which depends on its version and settings
+fn without_comments(message: &str) -> Option<String> {
+    let mut git = Command::new("git")
+        .args(["stripspace", "--strip-comments"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    // Git reads everything before it answers. Dropping the pipe ends the input.
+    git.stdin.take()?.write_all(message.as_bytes()).ok()?;
+    let output = git.wait_with_output().ok()?;
+    output.status.success().then_some(())?;
+    String::from_utf8(output.stdout).ok()
+}
+
 /// A hook as it was before an installation
 struct SavedHook {
     path: PathBuf,
@@ -334,7 +335,6 @@ pub struct CommitMessageValidator {
     max_subject_length: usize,
     required_types: Vec<String>,
     validate_scope: bool,
-    comment_prefix: String,
 }
 
 impl Default for CommitMessageValidator {
@@ -356,7 +356,6 @@ impl Default for CommitMessageValidator {
                 "revert".to_string(),
             ],
             validate_scope: false,
-            comment_prefix: "#".to_string(),
         }
     }
 }
@@ -400,19 +399,17 @@ impl CommitMessageValidator {
         self
     }
 
-    /// Set the text that starts a comment, which Git removes from messages
-    pub fn comment_prefix(mut self, prefix: String) -> Self {
-        self.comment_prefix = prefix;
-        self
-    }
-
     /// Validate a commit message
     pub fn validate(&self, message: &str) -> Result<(), ValidationError> {
         // Git removes blank lines and comments before the subject
         let subject = message
             .lines()
-            .find(|line| !line.trim().is_empty() && !line.starts_with(&self.comment_prefix))
+            .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
             .unwrap_or("");
+        self.validate_subject(subject)
+    }
+
+    fn validate_subject(&self, subject: &str) -> Result<(), ValidationError> {
         if is_git_subject(subject) {
             return Ok(());
         }
@@ -456,7 +453,10 @@ impl CommitMessageValidator {
         let content =
             fs::read_to_string(path.as_ref()).map_err(|_| ValidationError::InvalidFormat)?;
 
-        self.validate(&content)
+        match without_comments(&content) {
+            Some(message) => self.validate_subject(message.lines().next().unwrap_or("")),
+            None => self.validate(&content),
+        }
     }
 }
 

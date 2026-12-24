@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Prepare releases through a pull request so protected branches can publish a version that matches the CLI.
 - When one of the two hooks cannot be written, installation puts both back as they were.
-- Validation follows Git's `core.commentChar` and `core.commentString` settings.
+- Validation lets Git remove the comments, so it follows `core.commentChar` and `core.commentString`.
 
 ## 1.0.0 (2026-07-20)
 

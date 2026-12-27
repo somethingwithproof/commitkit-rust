@@ -66,6 +66,7 @@ OPTIONS:
         --changelog         Update changelog after committing
         --install-hooks     Install git hooks
         --stats             Show commit statistics
+        --format <FORMAT>   Output format for --stats (text, json, csv, default text)
         --days              Number of days to analyze for stats (default: all)
         --validate          Validate a commit message file
         --prepare-msg       Prepare commit message (used by git hook)
@@ -139,9 +140,19 @@ commitkit --install-hooks
 # Show commit statistics for the last 30 days
 commitkit --stats --days 30
 
+# Export all counts, including scopes and contributors outside the top five
+commitkit --stats --days 30 --format json > stats.json
+commitkit --stats --format csv > stats.csv
+
 # Validate a commit message
 commitkit --validate .git/COMMIT_EDITMSG
 ```
+
+The default text summary shows the five most frequent scopes and contributors.
+JSON includes `total_commits`, `type_counts`, `scope_counts`, `contributors` and
+`commits_by_date`. CSV writes a `dimension,key,count` header followed by one row
+per type, scope, contributor and date. Both exports sort keys within each group
+and use the same field names in every language.
 
 ## Development
 

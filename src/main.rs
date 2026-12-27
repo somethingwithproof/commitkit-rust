@@ -11,6 +11,13 @@ use commitkit::git;
 use commitkit::i18n::{extract_cli_lang_os, fmt1, fmt2, Locale};
 use commitkit::prompt::{Prompter, TerminalPrompter};
 
+#[derive(Debug, clap::ValueEnum, Clone, Copy)]
+enum StatsFormat {
+    Text,
+    Json,
+    Csv,
+}
+
 /// CLI tool for creating conventional commits
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -47,6 +54,10 @@ struct Args {
     #[clap(long)]
     stats: bool,
 
+    /// Output format for --stats
+    #[clap(long, value_enum, requires = "stats", default_value = "text")]
+    format: StatsFormat,
+
     /// Number of days to analyze for stats (default: all)
     #[clap(long)]
     days: Option<u32>,
@@ -76,6 +87,7 @@ fn localized_command(locale: Locale) -> clap::Command {
         .mut_arg("changelog", |a| a.help(cat.cli_opt_changelog))
         .mut_arg("install_hooks", |a| a.help(cat.cli_opt_install_hooks))
         .mut_arg("stats", |a| a.help(cat.cli_opt_stats))
+        .mut_arg("format", |a| a.help(cat.cli_opt_format))
         .mut_arg("days", |a| a.help(cat.cli_opt_days))
         .mut_arg("validate", |a| a.help(cat.cli_opt_validate))
         .mut_arg("prepare_msg", |a| a.help(cat.cli_opt_prepare_msg))
@@ -366,9 +378,20 @@ fn show_commit_stats(args: &Args, locale: Locale) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!(cat.err_not_git_repo))?;
 
     let analyzer = commitkit::stats::CommitAnalyzer::new(repo_root.to_str().unwrap_or("."));
-    let summary = analyzer.get_type_summary_localized(args.days, locale)?;
-
-    println!("{}", summary);
+    match args.format {
+        StatsFormat::Text => println!(
+            "{}",
+            analyzer.get_type_summary_localized(args.days, locale)?
+        ),
+        StatsFormat::Json => {
+            // JSON values use sorted object keys, independent of HashMap iteration order.
+            let value = serde_json::to_value(analyzer.analyze_commits(args.days)?)?;
+            println!("{value}");
+        }
+        StatsFormat::Csv => analyzer
+            .analyze_commits(args.days)?
+            .write_csv(std::io::stdout().lock())?,
+    }
     Ok(())
 }
 
@@ -692,6 +715,7 @@ mod tests {
             changelog: false,
             install_hooks: false,
             stats: false,
+            format: StatsFormat::Text,
             days: None,
             validate: None,
             prepare_msg: None,
@@ -715,6 +739,7 @@ mod tests {
             assert!(help.contains(cat.cli_opt_changelog));
             assert!(help.contains(cat.cli_opt_install_hooks));
             assert!(help.contains(cat.cli_opt_stats));
+            assert!(help.contains(cat.cli_opt_format));
             assert!(help.contains(cat.cli_opt_days));
             assert!(help.contains(cat.cli_opt_validate));
             assert!(help.contains(cat.cli_opt_prepare_msg));

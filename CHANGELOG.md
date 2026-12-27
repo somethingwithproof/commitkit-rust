@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- Export complete commit counts with `--stats --format json` or `--stats --format csv`.
+
 ### Fixed
 
 - Prepare releases through a pull request so protected branches can publish a version that matches the CLI.

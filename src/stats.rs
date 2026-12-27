@@ -2,17 +2,38 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 
 /// Statistics for commit types
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct CommitStats {
     pub total_commits: usize,
     pub type_counts: HashMap<String, usize>,
     pub scope_counts: HashMap<String, usize>,
     pub contributors: HashMap<String, usize>,
     pub commits_by_date: HashMap<String, usize>,
+}
+
+impl CommitStats {
+    /// Write all counts, sorted by key within each dimension.
+    pub fn write_csv(&self, output: impl std::io::Write) -> Result<()> {
+        let mut csv = csv::Writer::from_writer(output);
+        csv.write_record(["dimension", "key", "count"])?;
+        for (dimension, counts) in [
+            ("type", &self.type_counts),
+            ("scope", &self.scope_counts),
+            ("contributor", &self.contributors),
+            ("date", &self.commits_by_date),
+        ] {
+            for (key, count) in counts.iter().collect::<BTreeMap<_, _>>() {
+                csv.serialize((dimension, key, count))?;
+            }
+        }
+        csv.flush()?;
+        Ok(())
+    }
 }
 
 pub struct CommitAnalyzer {
@@ -35,7 +56,8 @@ impl CommitAnalyzer {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.repo_path)
             .arg("log")
-            .arg("--pretty=format:%h|%an|%ae|%ad|%s")
+            // Authors and scopes can themselves contain pipes.
+            .arg("--pretty=format:%an%x00%ad%x00%s")
             .arg("--date=short");
 
         // Add date filter if specified
@@ -55,15 +77,12 @@ impl CommitAnalyzer {
                 continue;
             }
 
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() < 5 {
+            let mut fields = line.splitn(3, '\0');
+            let (Some(author), Some(date), Some(subject)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
                 continue;
-            }
-
-            let _hash = parts[0];
-            let author = parts[1];
-            let date = parts[3];
-            let subject = parts[4];
+            };
 
             // Extract commit type and scope using regex
             if let Some(captures) = re.captures(subject) {
